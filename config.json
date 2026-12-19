@@ -1,0 +1,12 @@
+{
+  "machine_id": "C&C-05",
+  "machine_name": "Auto Crimping Machine C&C 05",
+  "server_url": "http://192.168.90.19:3000/api/man-machine-interlink/machine-status",
+  "log_dir": "C:\\pc_TCM\\bin\\Log",
+  "data_dir": "C:\\pc_TCM\\bin\\data01",
+  "process_name": "CFMapp.exe",
+  "require_process": true,
+  "heartbeat_interval_sec": 2.0,
+  "poll_interval_sec": 0.5,
+  "request_timeout_sec": 3.0
+}
