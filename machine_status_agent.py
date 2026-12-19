@@ -827,7 +827,7 @@ class LogStateTracker:
 class ProMXTracker:
     """Tracks Soltec ProMX_X (CFMMX2) CSV logs (C:\\Soltec\\ProMX_X\\Data\\Log\\YYYYMMDD.csv)."""
 
-    IDLE_TIMEOUT_SEC = 15.0
+    IDLE_TIMEOUT_SEC = 45.0
 
     def __init__(self) -> None:
         self.current_date: str = ""
