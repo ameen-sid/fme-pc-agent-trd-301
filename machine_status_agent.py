@@ -56,7 +56,7 @@ TCM_STATES: dict[int, tuple[str, str]] = {
     1: ("OffLineState", "POWER_OFF"),
     2: ("OnLineState", "IDLE"),
     3: ("PreloadState", "IDLE"),
-    4: ("JudgeOperationState", "RUNNING"),
+    4: ("JudgeOperationState", "IDLE"),
     5: ("TeachOperationState", "RUNNING"),
     6: ("GoodTeachOperationState", "RUNNING"),
     7: ("BypassOperationState", "RUNNING"),
@@ -554,6 +554,8 @@ class CfmDataReader:
 class LogStateTracker:
     """Tracks live state, production count, and runtime from CFMapp logs."""
 
+    JUDGE_IDLE_TIMEOUT_SEC = 20.0
+
     def __init__(self) -> None:
         self.current_date: str = ""
         self.current_file: Path | None = None
@@ -568,6 +570,8 @@ class LogStateTracker:
         self.last_event: str = "Initialized"
         self.last_log_dt: datetime | None = None
         self._last_crimp_dt: datetime | None = None
+        self._last_crimp_mono: float | None = None
+        self._loading_history: bool = False
         self.detected_data_dir: Path | None = None
         self.crimp_times: deque[datetime] = deque()
 
@@ -676,6 +680,8 @@ class LogStateTracker:
             self.teach_rbt_active = False
         elif "[START指示メッセージ受信 from PcControl]" in body:
             self.log_status = "RUNNING"
+            if not self._loading_history:
+                self._last_crimp_mono = time.monotonic()
             self.cfm_connected = True
             self.last_event = "START received from PcControl"
         elif "[CFM停止メッセージ受信 from PcControl]" in body:
@@ -705,6 +711,10 @@ class LogStateTracker:
         elif "cfmReceiveMessage : 103" in body or "cfmReceiveMessage: 103" in body:
             if ts_str:
                 self.last_crimp_at = ts_str
+            if self.state_code == 4:
+                self.log_status = "RUNNING"
+                if not self._loading_history:
+                    self._last_crimp_mono = time.monotonic()
             self.cfm_connected = True
         elif "Writing Trend File" in body:
             m_trend = RE_TREND_FILE.search(body)
@@ -724,6 +734,10 @@ class LogStateTracker:
                     if ts_dt:
                         self.crimp_times.append(ts_dt)
                         self._prune_crimps()
+                if self.state_code == 4:
+                    self.log_status = "RUNNING"
+                    if not self._loading_history:
+                        self._last_crimp_mono = time.monotonic()
                 if ts_str:
                     self.last_crimp_at = ts_str
                 self.cfm_connected = True
@@ -759,6 +773,8 @@ class LogStateTracker:
         self.teach_intervals.clear()
         self._teach_started_at = None
         self._last_crimp_dt = None
+        self._last_crimp_mono = None
+        self._loading_history = True
         self.crimp_times.clear()
         self.file_offsets.clear()
         self.shift_totals = {
@@ -779,6 +795,17 @@ class LogStateTracker:
                 self.current_file = path
             except OSError:
                 continue
+
+        self._loading_history = False
+        if self.state_code == 4:
+            if (
+                self._last_crimp_dt is not None
+                and 0 <= (datetime.now() - self._last_crimp_dt).total_seconds() <= self.JUDGE_IDLE_TIMEOUT_SEC
+            ):
+                self.log_status = "RUNNING"
+                self._last_crimp_mono = time.monotonic()
+            else:
+                self.log_status = "IDLE"
 
         if self.current_file is not None:
             self.last_event = f"Tracking {self.current_file.name}"
@@ -821,15 +848,27 @@ class LogStateTracker:
             except OSError as exc:
                 self.last_event = f"Log read error: {exc}"
 
+        if (
+            self.state_code == 4
+            and self.log_status == "RUNNING"
+            and (
+                self._last_crimp_mono is None
+                or (time.monotonic() - self._last_crimp_mono) > self.JUDGE_IDLE_TIMEOUT_SEC
+            )
+        ):
+            self.log_status = "IDLE"
+            changed = True
+
         return changed
 
 
 class ProMXTracker:
     """Tracks Soltec ProMX_X (CFMMX2) CSV logs (C:\\Soltec\\ProMX_X\\Data\\Log\\YYYYMMDD.csv)."""
 
-    IDLE_TIMEOUT_SEC = 45.0
+    IDLE_TIMEOUT_SEC = 90.0
 
-    def __init__(self) -> None:
+    def __init__(self, idle_timeout_sec: float = IDLE_TIMEOUT_SEC) -> None:
+        self.idle_timeout_sec: float = max(15.0, float(idle_timeout_sec))
         self.current_date: str = ""
         self.current_file: Path | None = None
         self.file_offsets: dict[Path, int] = {}
@@ -1013,11 +1052,22 @@ class ProMXTracker:
 
         self._prune_crimps()
         now_mono = time.monotonic()
+        self._loading_history = False
+        if self.state_code == 4:
+            if (
+                self._last_crimp_dt is not None
+                and 0 <= (datetime.now() - self._last_crimp_dt).total_seconds() <= self.JUDGE_IDLE_TIMEOUT_SEC
+            ):
+                self.log_status = "RUNNING"
+                self._last_crimp_mono = time.monotonic()
+            else:
+                self.log_status = "IDLE"
+
         if self.current_file is not None:
             self.last_event = f"Tracking {self.current_file.name}"
             try:
                 age = time.time() - self.current_file.stat().st_mtime
-                if 0 <= age <= self.IDLE_TIMEOUT_SEC:
+                if 0 <= age <= self.idle_timeout_sec:
                     self.log_status = "RUNNING"
                     self.state_code = 4
                     self.state_name = "ProMX_Running"
@@ -1063,14 +1113,14 @@ class ProMXTracker:
             self.state_code = 4
             self.state_name = "ProMX_Running"
             if self._last_runtime_mono is not None:
-                dt_sec = min(self.IDLE_TIMEOUT_SEC, max(0.0, now_mono - self._last_runtime_mono))
+                dt_sec = min(self.idle_timeout_sec, max(0.0, now_mono - self._last_runtime_mono))
                 _p_date, sid = get_prod_date_and_shift(datetime.now())
                 self.shift_totals[sid]["runtime_seconds"] += dt_sec
             self._last_activity_mono = now_mono
             self._last_runtime_mono = now_mono
             self.last_heartbeat_at = datetime.now().isoformat(timespec="milliseconds")
         elif self.log_status == "RUNNING":
-            if self._last_activity_mono is not None and (now_mono - self._last_activity_mono) <= self.IDLE_TIMEOUT_SEC:
+            if self._last_activity_mono is not None and (now_mono - self._last_activity_mono) <= self.idle_timeout_sec:
                 if self._last_runtime_mono is not None:
                     dt_sec = max(0.0, now_mono - self._last_runtime_mono)
                     _p_date, sid = get_prod_date_and_shift(datetime.now())
@@ -1301,7 +1351,12 @@ def main() -> int:
     watchdog_sec = max(30.0, float(cfg.get("watchdog_minutes", DEFAULT_WATCHDOG_MINUTES)) * 60.0)
     gap_threshold_sec = max(3.0 * poll_sec, 10.0)
 
-    tracker: LogStateTracker | ProMXTracker = ProMXTracker() if sw_mode == "promx" else LogStateTracker()
+    promx_idle_timeout = float(cfg.get("promx_idle_timeout_sec", ProMXTracker.IDLE_TIMEOUT_SEC))
+    tracker: LogStateTracker | ProMXTracker = (
+        ProMXTracker(idle_timeout_sec=promx_idle_timeout)
+        if sw_mode == "promx"
+        else LogStateTracker()
+    )
     cfm_reader = CfmDataReader(data_dir)
     last_sent_at = 0.0
     last_hb_file_wall = 0.0
