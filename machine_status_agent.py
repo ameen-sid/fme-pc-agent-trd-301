@@ -66,6 +66,9 @@ WAVE_DATA_TAG = b"[wavedata]"
 RE_TIMESTAMP = re.compile(r"^(\d{4}[-/]\d{2}[-/]\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?)\s*:\s*(.*)$")
 RE_STATE = re.compile(r"AuthorityOperationSet:.*\bstate=(\d+)")
 RE_WAVE_FILE = re.compile(r"Writing Wave File\s*:\s*(.+)", re.IGNORECASE)
+RE_TREND_FILE = re.compile(r"Writing Trend File\s*:\s*(.+)", re.IGNORECASE)
+RE_CHANNEL_ENABLE = re.compile(r"F(\d)\s+R(\d)\s*$")
+ACTIVE_CRIMP_GAP_MAX_SEC = 15.0
 
 
 def now_str() -> str:
@@ -574,6 +577,9 @@ class LogStateTracker:
         self._teach_started_at: datetime | None = None
         self.teach_rbt_active: bool = False
         self.judge_enabled: bool = True
+        self.enabled_f: bool = True
+        self.enabled_r: bool = True
+        self._last_active_crimp_dt: datetime | None = None
         self.shift_totals: dict[str, dict[str, Any]] = {
             "A": {"production_count": 0, "runtime_seconds": 0.0},
             "B": {"production_count": 0, "runtime_seconds": 0.0},
@@ -600,42 +606,31 @@ class LogStateTracker:
         return len(self.crimp_times)
 
     def get_runtime_seconds(self, now: datetime | None = None) -> float:
-        total = self.accumulated_run_sec_today
-        if self.log_status == "RUNNING" and self.run_started_at is not None:
-            ref = now or datetime.now()
-            if ref > self.run_started_at:
-                total += (ref - self.run_started_at).total_seconds()
-        return round(total, 1)
+        return round(self.accumulated_run_sec_today, 1)
 
     def get_shift_totals(self, now: datetime | None = None) -> dict[str, dict[str, Any]]:
-        snapshot = {
+        return {
             sid: {
                 "production_count": int(vals["production_count"]),
-                "runtime_seconds": float(vals["runtime_seconds"]),
+                "runtime_seconds": round(float(vals["runtime_seconds"]), 1),
             }
             for sid, vals in self.shift_totals.items()
         }
-        if self.log_status == "RUNNING" and self.run_started_at is not None and self.current_date:
-            base = datetime.strptime(self.current_date, "%Y%m%d")
-            prod_day_end = (base + timedelta(days=1)).replace(hour=6, minute=0, second=0, microsecond=0)
-            ref = min(now or datetime.now(), prod_day_end)
-            _add_runtime_interval(snapshot, self.current_date, self.run_started_at, ref)
-        for sid in snapshot:
-            snapshot[sid]["runtime_seconds"] = round(snapshot[sid]["runtime_seconds"], 1)
-        return snapshot
+
+    def _add_crimp_runtime(self, ev_dt: datetime) -> None:
+        if self._last_active_crimp_dt is not None:
+            gap = (ev_dt - self._last_active_crimp_dt).total_seconds()
+            if 0 < gap <= ACTIVE_CRIMP_GAP_MAX_SEC:
+                self.accumulated_run_sec_today += gap
+                if self.current_date:
+                    _add_runtime_interval(self.shift_totals, self.current_date, self._last_active_crimp_dt, ev_dt)
+        self._last_active_crimp_dt = ev_dt
 
     def _update_runtime(self, prev_status: str, new_status: str, ts_dt: datetime | None) -> None:
-        if prev_status == new_status:
-            return
-        ref = ts_dt or datetime.now()
-        if prev_status == "RUNNING" and self.run_started_at is not None:
-            if ref > self.run_started_at:
-                self.accumulated_run_sec_today += (ref - self.run_started_at).total_seconds()
-                if self.current_date:
-                    _add_runtime_interval(self.shift_totals, self.current_date, self.run_started_at, ref)
+        if new_status != "RUNNING":
             self.run_started_at = None
-        if new_status == "RUNNING":
-            self.run_started_at = ref
+        elif prev_status != "RUNNING":
+            self.run_started_at = ts_dt or datetime.now()
 
     def process_line(self, line: str) -> bool:
         """Parse one log line. Return True if status or state_code changed."""
@@ -700,25 +695,36 @@ class LogStateTracker:
             if self.log_status == "POWER_OFF":
                 self.log_status = "IDLE"
             self.last_event = "Link Online"
+        elif "チャネル有効無効変更メッセージ受信" in body:
+            mc = RE_CHANNEL_ENABLE.search(body)
+            if mc:
+                self.enabled_f = mc.group(1) == "1"
+                self.enabled_r = mc.group(2) == "1"
         elif "cfmReceiveMessage : 103" in body or "cfmReceiveMessage: 103" in body:
-            ev_dt = ts_dt or datetime.now()
-            is_teach = self.state_code == 5
-            is_duplicate_side = (
-                self._last_crimp_dt is not None
-                and 0 <= (ev_dt - self._last_crimp_dt).total_seconds() < 0.30
-            )
-            if not is_teach and not is_duplicate_side:
-                self._last_crimp_dt = ev_dt
-                ev_prod_date, ev_shift = get_prod_date_and_shift(ev_dt)
-                if not self.current_date or ev_prod_date == self.current_date:
-                    self.production_count_today += 1
-                    self.shift_totals[ev_shift]["production_count"] += 1
-                if ts_dt:
-                    self.crimp_times.append(ts_dt)
-                    self._prune_crimps()
             if ts_str:
                 self.last_crimp_at = ts_str
             self.cfm_connected = True
+        elif "Writing Trend File" in body:
+            m_trend = RE_TREND_FILE.search(body)
+            if m_trend:
+                t_name = Path(m_trend.group(1).strip()).name.upper()
+                is_f = t_name.startswith("F")
+                is_r = t_name.startswith("R")
+                count_this = (is_f and self.enabled_f) or (is_r and (not self.enabled_f) and self.enabled_r)
+                ev_dt = ts_dt or datetime.now()
+                if self.state_code != 5 and count_this:
+                    self._last_crimp_dt = ev_dt
+                    ev_prod_date, ev_shift = get_prod_date_and_shift(ev_dt)
+                    if not self.current_date or ev_prod_date == self.current_date:
+                        self.production_count_today += 1
+                        self.shift_totals[ev_shift]["production_count"] += 1
+                    self._add_crimp_runtime(ev_dt)
+                    if ts_dt:
+                        self.crimp_times.append(ts_dt)
+                        self._prune_crimps()
+                if ts_str:
+                    self.last_crimp_at = ts_str
+                self.cfm_connected = True
         elif "cfmReceiveMessage : 107" in body or "cfmReceiveMessage: 107" in body:
             if ts_str:
                 self.last_heartbeat_at = ts_str
