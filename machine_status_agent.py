@@ -9,9 +9,11 @@ Uses only Python standard library modules (no pip packages required).
 from __future__ import annotations
 
 import argparse
+import csv
 import ctypes
 import getpass
 import glob
+import io
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -822,6 +824,272 @@ class LogStateTracker:
         return changed
 
 
+class ProMXTracker:
+    """Tracks Soltec ProMX_X (CFMMX2) CSV logs (C:\\Soltec\\ProMX_X\\Data\\Log\\YYYYMMDD.csv)."""
+
+    IDLE_TIMEOUT_SEC = 15.0
+
+    def __init__(self) -> None:
+        self.current_date: str = ""
+        self.current_file: Path | None = None
+        self.file_offsets: dict[Path, int] = {}
+        self.log_status: str = "IDLE"
+        self.state_code: int = 2
+        self.state_name: str = "ProMX_Idle"
+        self.cfm_connected: bool = True
+        self.last_crimp_at: str | None = None
+        self.last_heartbeat_at: str | None = None
+        self.last_event: str = "Initialized"
+        self.last_log_dt: datetime | None = None
+        self.detected_data_dir: Path | None = None
+        self.crimp_times: deque[datetime] = deque()
+
+        self.production_count_today: int = 0
+        self.shift_totals: dict[str, dict[str, Any]] = {
+            "A": {"production_count": 0, "runtime_seconds": 0.0},
+            "B": {"production_count": 0, "runtime_seconds": 0.0},
+            "C": {"production_count": 0, "runtime_seconds": 0.0},
+        }
+        self.shift_errors_f: dict[str, int] = {"A": 0, "B": 0, "C": 0}
+        self.shift_errors_r: dict[str, int] = {"A": 0, "B": 0, "C": 0}
+        self._pending_ch: str | None = None
+        self._active_mins: dict[str, set[str]] = {"A": set(), "B": set(), "C": set()}
+        self._last_activity_mono: float | None = None
+        self._last_runtime_mono: float | None = None
+
+    def is_in_teach_window(self, _ev_dt: datetime) -> bool:
+        return False
+
+    def _prune_crimps(self, now: datetime | None = None) -> None:
+        cutoff = (now or datetime.now()) - timedelta(hours=1)
+        while self.crimp_times and self.crimp_times[0] < cutoff:
+            self.crimp_times.popleft()
+
+    def get_pcs_per_hr(self) -> int:
+        self._prune_crimps()
+        return len(self.crimp_times)
+
+    def get_shift_totals(self, now: datetime | None = None) -> dict[str, dict[str, Any]]:
+        return {
+            sid: {
+                "production_count": int(vals["production_count"]),
+                "runtime_seconds": round(float(vals["runtime_seconds"]), 1),
+            }
+            for sid, vals in self.shift_totals.items()
+        }
+
+    @staticmethod
+    def _parse_soltec_dt(raw: str) -> datetime | None:
+        parts = raw.strip().split()
+        if len(parts) < 3:
+            return None
+        try:
+            y, m, d = map(int, parts[0].split("/"))
+            hh, mm = map(int, parts[1].split(":"))
+            ampm = parts[2].upper()
+            if ampm == "PM" and hh < 12:
+                hh += 12
+            elif ampm == "AM" and hh == 12:
+                hh = 0
+            return datetime(y, m, d, hh, mm, 0)
+        except (ValueError, IndexError):
+            return None
+
+    def _process_csv_row(self, row: list[str], date_str: str, is_live: bool) -> bool:
+        # Columns: 0=CH, 3=Mode, 5=T1 Judge, 7=T2 Judge, 9=T3 Judge, 11=TD Judge, 25=Date
+        if len(row) < 26:
+            return False
+        ch = row[0].strip()
+        if ch not in ("1", "2"):
+            return False
+        mode = row[3].strip().upper()
+        ev_dt = self._parse_soltec_dt(row[25])
+        if ev_dt is None:
+            return False
+
+        ev_prod_date, ev_shift = get_prod_date_and_shift(ev_dt)
+        if ev_prod_date != date_str:
+            return False
+
+        self.last_log_dt = ev_dt
+        if mode != "OPE":
+            return False
+
+        is_bad = any(
+            row[idx].strip().upper() != "GOOD"
+            for idx in (5, 7, 9, 11)
+        )
+        if is_bad:
+            if ch == "1":
+                self.shift_errors_f[ev_shift] += 1
+            else:
+                self.shift_errors_r[ev_shift] += 1
+            return True
+
+        # Pair CH=1 and CH=2 on the same wire; single-ended repeats increment immediately
+        if self._pending_ch is None:
+            self._pending_ch = ch
+            self.production_count_today += 1
+            self.shift_totals[ev_shift]["production_count"] += 1
+            self.crimp_times.append(ev_dt)
+        elif self._pending_ch != ch:
+            self._pending_ch = None
+        else:
+            self._pending_ch = ch
+            self.production_count_today += 1
+            self.shift_totals[ev_shift]["production_count"] += 1
+            self.crimp_times.append(ev_dt)
+
+        if not is_live:
+            min_key = ev_dt.strftime("%Y-%m-%d %H:%M")
+            if min_key not in self._active_mins[ev_shift]:
+                self._active_mins[ev_shift].add(min_key)
+                self.shift_totals[ev_shift]["runtime_seconds"] += 60.0
+        else:
+            self.last_crimp_at = datetime.now().isoformat(timespec="milliseconds")
+
+        return True
+
+    def _csv_paths_for_prod_day(self, log_dir: Path, date_str: str) -> list[Path]:
+        base_dt = datetime.strptime(date_str, "%Y%m%d")
+        next_str = (base_dt + timedelta(days=1)).strftime("%Y%m%d")
+        paths = []
+        for d in (date_str, next_str):
+            p = log_dir / f"{d}.csv"
+            if p.exists():
+                paths.append(p)
+        return paths
+
+    def _load_today_history(self, log_dir: Path, date_str: str) -> None:
+        self.current_date = date_str
+        self.current_file = None
+        self.file_offsets.clear()
+        self.production_count_today = 0
+        self.shift_totals = {
+            "A": {"production_count": 0, "runtime_seconds": 0.0},
+            "B": {"production_count": 0, "runtime_seconds": 0.0},
+            "C": {"production_count": 0, "runtime_seconds": 0.0},
+        }
+        self.shift_errors_f = {"A": 0, "B": 0, "C": 0}
+        self.shift_errors_r = {"A": 0, "B": 0, "C": 0}
+        self._pending_ch = None
+        self._active_mins = {"A": set(), "B": set(), "C": set()}
+        self.crimp_times.clear()
+
+        for path in self._csv_paths_for_prod_day(log_dir, date_str):
+            try:
+                raw = path.read_bytes()
+                last_nl = raw.rfind(b"\n")
+                if last_nl == -1:
+                    continue
+                text = raw[: last_nl + 1].decode("utf-8", errors="replace")
+                self.file_offsets[path] = last_nl + 1
+                self.current_file = path
+                for row in csv.reader(io.StringIO(text)):
+                    self._process_csv_row(row, date_str, is_live=False)
+            except OSError:
+                continue
+
+        self._prune_crimps()
+        now_mono = time.monotonic()
+        if self.current_file is not None:
+            self.last_event = f"Tracking {self.current_file.name}"
+            try:
+                age = time.time() - self.current_file.stat().st_mtime
+                if 0 <= age <= self.IDLE_TIMEOUT_SEC:
+                    self.log_status = "RUNNING"
+                    self.state_code = 4
+                    self.state_name = "ProMX_Running"
+                    self._last_activity_mono = now_mono
+                    self._last_runtime_mono = now_mono
+            except OSError:
+                pass
+
+    def poll_log(self, log_dir: Path, date_str: str) -> bool:
+        if self.current_date != date_str:
+            self._load_today_history(log_dir, date_str)
+            return True
+
+        prev_status = self.log_status
+        now_mono = time.monotonic()
+        got_new_ope = False
+
+        for path in self._csv_paths_for_prod_day(log_dir, date_str):
+            prev_offset = self.file_offsets.get(path, 0)
+            try:
+                size = path.stat().st_size
+                if size < prev_offset:
+                    prev_offset = 0
+                if size == prev_offset:
+                    continue
+                with path.open("rb") as fh:
+                    fh.seek(prev_offset)
+                    raw_chunk = fh.read()
+                    last_nl = raw_chunk.rfind(b"\n")
+                    if last_nl == -1:
+                        continue
+                    text = raw_chunk[: last_nl + 1].decode("utf-8", errors="replace")
+                    self.file_offsets[path] = prev_offset + last_nl + 1
+                self.current_file = path
+                for row in csv.reader(io.StringIO(text)):
+                    if self._process_csv_row(row, date_str, is_live=True):
+                        got_new_ope = True
+            except OSError as exc:
+                self.last_event = f"CSV read error: {exc}"
+
+        if got_new_ope:
+            self.log_status = "RUNNING"
+            self.state_code = 4
+            self.state_name = "ProMX_Running"
+            if self._last_runtime_mono is not None:
+                dt_sec = min(self.IDLE_TIMEOUT_SEC, max(0.0, now_mono - self._last_runtime_mono))
+                _p_date, sid = get_prod_date_and_shift(datetime.now())
+                self.shift_totals[sid]["runtime_seconds"] += dt_sec
+            self._last_activity_mono = now_mono
+            self._last_runtime_mono = now_mono
+            self.last_heartbeat_at = datetime.now().isoformat(timespec="milliseconds")
+        elif self.log_status == "RUNNING":
+            if self._last_activity_mono is not None and (now_mono - self._last_activity_mono) <= self.IDLE_TIMEOUT_SEC:
+                if self._last_runtime_mono is not None:
+                    dt_sec = max(0.0, now_mono - self._last_runtime_mono)
+                    _p_date, sid = get_prod_date_and_shift(datetime.now())
+                    self.shift_totals[sid]["runtime_seconds"] += dt_sec
+                self._last_runtime_mono = now_mono
+            else:
+                self.log_status = "IDLE"
+                self.state_code = 2
+                self.state_name = "ProMX_Idle"
+                self._last_runtime_mono = None
+
+        self._prune_crimps()
+        return self.log_status != prev_status
+
+
+def detect_software_mode(cfg: dict[str, Any]) -> tuple[str, Path, Path]:
+    """Return (mode, log_dir, data_dir) supporting both pc_TCM and Soltec ProMX_X."""
+    sw = str(cfg.get("software_type") or "auto").strip().lower()
+    cfg_log = Path(cfg.get("log_dir", r"C:\pc_TCM\bin\Log"))
+    cfg_data = Path(cfg.get("data_dir") or (cfg_log.parent / "data01"))
+    promx_default = Path(cfg.get("promx_log_dir") or r"C:\Soltec\ProMX_X\Data\Log")
+
+    if sw == "promx":
+        p_log = cfg_log if list(cfg_log.glob("*.csv")) else promx_default
+        if cfg_log.exists() and not list(cfg_log.glob("cfmlog*.txt")):
+            p_log = cfg_log
+        return "promx", p_log, p_log.parent
+    if sw == "pc_tcm":
+        return "pc_tcm", cfg_log, cfg_data
+
+    # Auto-detect: prefer pc_TCM if cfmlog*.txt or pc_TCM Log dir exists
+    if cfg_log.exists() and list(cfg_log.glob("cfmlog*.txt")):
+        return "pc_tcm", cfg_log, cfg_data
+    if cfg_log.exists() and list(cfg_log.glob("*.csv")):
+        return "promx", cfg_log, cfg_log.parent
+    if promx_default.exists():
+        return "promx", promx_default, promx_default.parent
+    return "pc_tcm", cfg_log, cfg_data
+
+
 def post_status(server_url: str, payload: dict[str, Any], timeout: float) -> tuple[bool, str | None]:
     """Send status JSON to the LAN server via HTTP POST. Returns (ok, error_msg)."""
     data = json.dumps(payload).encode("utf-8")
@@ -842,13 +1110,17 @@ def post_status(server_url: str, payload: dict[str, Any], timeout: float) -> tup
 
 def build_payload(
     cfg: dict[str, Any],
-    tracker: LogStateTracker,
+    tracker: LogStateTracker | ProMXTracker,
     cfm_reader: CfmDataReader,
     proc_running: bool,
     date_str: str,
 ) -> dict[str, Any]:
     """Assemble the status payload for the server."""
-    require_proc = bool(cfg.get("require_process", True))
+    is_promx = isinstance(tracker, ProMXTracker)
+    require_proc = bool(cfg.get("require_process", not is_promx))
+    if is_promx and cfg.get("process_name", "CFMapp.exe") == "CFMapp.exe" and not cfg.get("promx_process_name"):
+        require_proc = False
+
     if require_proc and not proc_running:
         effective_status = "POWER_OFF"
         state_name = "ProcessNotRunning"
@@ -858,10 +1130,6 @@ def build_payload(
         state_name = tracker.state_name
         cfm_connected = tracker.cfm_connected
 
-    if tracker.detected_data_dir is not None and tracker.detected_data_dir != cfm_reader.data_dir:
-        cfm_reader.data_dir = tracker.detected_data_dir
-        cfm_reader._cache.clear()
-
     now_dt = datetime.now()
     runtime_ref = (
         tracker.last_log_dt
@@ -869,33 +1137,47 @@ def build_payload(
         else now_dt
     )
     shifts = tracker.get_shift_totals(now=runtime_ref)
-    shift_err_f = cfm_reader.get_shift_error_counts("F", date_str, exclude_predicate=tracker.is_in_teach_window)
-    shift_err_r = cfm_reader.get_shift_error_counts("R", date_str, exclude_predicate=tracker.is_in_teach_window)
-    shift_ng_wires = cfm_reader.get_shift_unique_error_wires(date_str, exclude_predicate=tracker.is_in_teach_window)
-    for sid in ("A", "B", "C"):
-        shifts[sid]["cfm_error_f"] = shift_err_f.get(sid, 0)
-        shifts[sid]["cfm_error_r"] = shift_err_r.get(sid, 0)
-        shifts[sid]["production_count"] = max(
-            0, shifts[sid]["production_count"] - shift_ng_wires.get(sid, 0)
-        )
+
+    if is_promx:
+        shift_err_f = dict(tracker.shift_errors_f)
+        shift_err_r = dict(tracker.shift_errors_r)
+        for sid in ("A", "B", "C"):
+            shifts[sid]["cfm_error_f"] = shift_err_f.get(sid, 0)
+            shifts[sid]["cfm_error_r"] = shift_err_r.get(sid, 0)
+        cfm_f = {"error_count": sum(shift_err_f.values()), "wave_records": 0, "last_value": None, "last_time": None}
+        cfm_r = {"error_count": sum(shift_err_r.values()), "wave_records": 0, "last_value": None, "last_time": None}
+    else:
+        if tracker.detected_data_dir is not None and tracker.detected_data_dir != cfm_reader.data_dir:
+            cfm_reader.data_dir = tracker.detected_data_dir
+            cfm_reader._cache.clear()
+
+        shift_err_f = cfm_reader.get_shift_error_counts("F", date_str, exclude_predicate=tracker.is_in_teach_window)
+        shift_err_r = cfm_reader.get_shift_error_counts("R", date_str, exclude_predicate=tracker.is_in_teach_window)
+        shift_ng_wires = cfm_reader.get_shift_unique_error_wires(date_str, exclude_predicate=tracker.is_in_teach_window)
+        for sid in ("A", "B", "C"):
+            shifts[sid]["cfm_error_f"] = shift_err_f.get(sid, 0)
+            shifts[sid]["cfm_error_r"] = shift_err_r.get(sid, 0)
+            shifts[sid]["production_count"] = max(
+                0, shifts[sid]["production_count"] - shift_ng_wires.get(sid, 0)
+            )
+
+        cal_date = now_dt.strftime("%Y%m%d")
+        if date_str and date_str != cal_date:
+            f_prev = cfm_reader.get_side_stats("F", date_str)
+            r_prev = cfm_reader.get_side_stats("R", date_str)
+            f_curr = cfm_reader.get_side_stats("F", cal_date)
+            r_curr = cfm_reader.get_side_stats("R", cal_date)
+            cfm_f = {**f_prev, **f_curr, "wave_records": f_prev["wave_records"] + f_curr["wave_records"]}
+            cfm_r = {**r_prev, **r_curr, "wave_records": r_prev["wave_records"] + r_curr["wave_records"]}
+        else:
+            target_date = date_str or cal_date
+            cfm_f = cfm_reader.get_side_stats("F", target_date)
+            cfm_r = cfm_reader.get_side_stats("R", target_date)
+
+        cfm_f["error_count"] = sum(shift_err_f.values())
+        cfm_r["error_count"] = sum(shift_err_r.values())
 
     runtime_sec = round(sum(s["runtime_seconds"] for s in shifts.values()), 1)
-    cal_date = now_dt.strftime("%Y%m%d")
-    if date_str and date_str != cal_date:
-        # Past midnight inside Shift C: combine prod_date (06:00-23:59) + cal_date (00:00-05:59)
-        f_prev = cfm_reader.get_side_stats("F", date_str)
-        r_prev = cfm_reader.get_side_stats("R", date_str)
-        f_curr = cfm_reader.get_side_stats("F", cal_date)
-        r_curr = cfm_reader.get_side_stats("R", cal_date)
-        cfm_f = {**f_prev, **f_curr, "wave_records": f_prev["wave_records"] + f_curr["wave_records"]}
-        cfm_r = {**r_prev, **r_curr, "wave_records": r_prev["wave_records"] + r_curr["wave_records"]}
-    else:
-        target_date = date_str or cal_date
-        cfm_f = cfm_reader.get_side_stats("F", target_date)
-        cfm_r = cfm_reader.get_side_stats("R", target_date)
-
-    cfm_f["error_count"] = sum(shift_err_f.values())
-    cfm_r["error_count"] = sum(shift_err_r.values())
     prod_day_total = sum(s["production_count"] for s in shifts.values())
 
     return {
@@ -985,17 +1267,20 @@ def main() -> int:
                 pass
         return 1
 
-    log_dir = Path(cfg["log_dir"])
-    data_dir = Path(cfg.get("data_dir") or (log_dir.parent / "data01"))
+    sw_mode, log_dir, data_dir = detect_software_mode(cfg)
     server_url = cfg["server_url"]
     heartbeat_sec = float(cfg.get("heartbeat_interval_sec", 2.0))
     poll_sec = max(0.1, float(cfg.get("poll_interval_sec", 0.5)))
     timeout_sec = max(1.0, float(cfg.get("request_timeout_sec", 3.0)))
-    process_name = cfg.get("process_name", "CFMapp.exe")
+    process_name = (
+        cfg.get("promx_process_name", "")
+        if sw_mode == "promx"
+        else cfg.get("process_name", "CFMapp.exe")
+    )
     watchdog_sec = max(30.0, float(cfg.get("watchdog_minutes", DEFAULT_WATCHDOG_MINUTES)) * 60.0)
     gap_threshold_sec = max(3.0 * poll_sec, 10.0)
 
-    tracker = LogStateTracker()
+    tracker: LogStateTracker | ProMXTracker = ProMXTracker() if sw_mode == "promx" else LogStateTracker()
     cfm_reader = CfmDataReader(data_dir)
     last_sent_at = 0.0
     last_hb_file_wall = 0.0
@@ -1025,8 +1310,9 @@ def main() -> int:
     wd_thread.start()
 
     logger.info(
-        "Configured machine_id=%s | server_url=%s | log_dir=%s | data_dir=%s",
+        "Configured machine_id=%s | mode=%s | server_url=%s | log_dir=%s | data_dir=%s",
         cfg["machine_id"],
+        sw_mode,
         server_url,
         log_dir,
         data_dir,
