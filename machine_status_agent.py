@@ -572,6 +572,8 @@ class LogStateTracker:
         self.run_started_at: datetime | None = None
         self.teach_intervals: list[tuple[datetime, datetime]] = []
         self._teach_started_at: datetime | None = None
+        self.teach_rbt_active: bool = False
+        self.judge_enabled: bool = True
         self.shift_totals: dict[str, dict[str, Any]] = {
             "A": {"production_count": 0, "runtime_seconds": 0.0},
             "B": {"production_count": 0, "runtime_seconds": 0.0},
@@ -657,6 +659,11 @@ class LogStateTracker:
         prev_status = self.log_status
         prev_code = self.state_code
 
+        if "rdoJudge.Tag=0" in body:
+            self.judge_enabled = False
+        elif "rdoJudge.Tag=1" in body:
+            self.judge_enabled = True
+
         m_state = RE_STATE.search(body)
         if m_state:
             code = int(m_state.group(1))
@@ -666,6 +673,10 @@ class LogStateTracker:
             self.log_status = status
             self.cfm_connected = code >= 2
             self.last_event = f"State -> {name} ({code})"
+        elif "Act Mode Changed, Teach_Rbt, True" in body:
+            self.teach_rbt_active = True
+        elif "Act Mode Changed, Teach_Rbt, False" in body:
+            self.teach_rbt_active = False
         elif "[START指示メッセージ受信 from PcControl]" in body:
             self.log_status = "RUNNING"
             self.cfm_connected = True
@@ -691,12 +702,11 @@ class LogStateTracker:
             self.last_event = "Link Online"
         elif "cfmReceiveMessage : 103" in body or "cfmReceiveMessage: 103" in body:
             ev_dt = ts_dt or datetime.now()
-            is_teach = self.state_code in (5, 6)
             is_duplicate_side = (
                 self._last_crimp_dt is not None
                 and 0 <= (ev_dt - self._last_crimp_dt).total_seconds() < 0.30
             )
-            if not is_teach and not is_duplicate_side:
+            if not is_duplicate_side:
                 self._last_crimp_dt = ev_dt
                 ev_prod_date, ev_shift = get_prod_date_and_shift(ev_dt)
                 if not self.current_date or ev_prod_date == self.current_date:
