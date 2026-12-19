@@ -702,11 +702,12 @@ class LogStateTracker:
             self.last_event = "Link Online"
         elif "cfmReceiveMessage : 103" in body or "cfmReceiveMessage: 103" in body:
             ev_dt = ts_dt or datetime.now()
+            is_teach = self.state_code == 5
             is_duplicate_side = (
                 self._last_crimp_dt is not None
                 and 0 <= (ev_dt - self._last_crimp_dt).total_seconds() < 0.30
             )
-            if not is_duplicate_side:
+            if not is_teach and not is_duplicate_side:
                 self._last_crimp_dt = ev_dt
                 ev_prod_date, ev_shift = get_prod_date_and_shift(ev_dt)
                 if not self.current_date or ev_prod_date == self.current_date:
@@ -731,8 +732,8 @@ class LogStateTracker:
 
         self._update_runtime(prev_status, self.log_status, ts_dt)
         if ts_dt is not None:
-            was_teach = prev_code in (5, 6)
-            is_teach_now = self.state_code in (5, 6)
+            was_teach = prev_code == 5
+            is_teach_now = self.state_code == 5
             if not was_teach and is_teach_now:
                 self._teach_started_at = ts_dt
             elif was_teach and not is_teach_now and self._teach_started_at is not None:
