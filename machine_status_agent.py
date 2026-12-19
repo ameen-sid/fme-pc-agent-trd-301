@@ -895,7 +895,13 @@ class ProMXTracker:
         except (ValueError, IndexError):
             return None
 
-    def _process_csv_row(self, row: list[str], date_str: str, is_live: bool) -> bool:
+    def _process_csv_row(
+        self,
+        row: list[str],
+        date_str: str,
+        is_live: bool,
+        clock_offset: timedelta = timedelta(0),
+    ) -> bool:
         # Columns: 0=CH, 3=Mode, 5=T1 Judge, 7=T2 Judge, 9=T3 Judge, 11=TD Judge, 25=Date
         if len(row) < 26:
             return False
@@ -903,10 +909,11 @@ class ProMXTracker:
         if ch not in ("1", "2"):
             return False
         mode = row[3].strip().upper()
-        ev_dt = self._parse_soltec_dt(row[25])
-        if ev_dt is None:
+        raw_dt = self._parse_soltec_dt(row[25])
+        if raw_dt is None:
             return False
 
+        ev_dt = datetime.now() if is_live else (raw_dt - clock_offset)
         ev_prod_date, ev_shift = get_prod_date_and_shift(ev_dt)
         if ev_prod_date != date_str:
             return False
@@ -978,6 +985,8 @@ class ProMXTracker:
 
         for path in self._csv_paths_for_prod_day(log_dir, date_str):
             try:
+                st = path.stat()
+                mtime_dt = datetime.fromtimestamp(st.st_mtime)
                 raw = path.read_bytes()
                 last_nl = raw.rfind(b"\n")
                 if last_nl == -1:
@@ -985,8 +994,20 @@ class ProMXTracker:
                 text = raw[: last_nl + 1].decode("utf-8", errors="replace")
                 self.file_offsets[path] = last_nl + 1
                 self.current_file = path
-                for row in csv.reader(io.StringIO(text)):
-                    self._process_csv_row(row, date_str, is_live=False)
+
+                parsed_rows = list(csv.reader(io.StringIO(text)))
+                clock_offset = timedelta(0)
+                for r in reversed(parsed_rows):
+                    if len(r) >= 26:
+                        last_csv_dt = self._parse_soltec_dt(r[25])
+                        if last_csv_dt is not None:
+                            diff = last_csv_dt - mtime_dt
+                            if abs(diff.total_seconds()) > 600:
+                                clock_offset = diff
+                            break
+
+                for row in parsed_rows:
+                    self._process_csv_row(row, date_str, is_live=False, clock_offset=clock_offset)
             except OSError:
                 continue
 
