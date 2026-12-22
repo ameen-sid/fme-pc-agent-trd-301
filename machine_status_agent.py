@@ -85,6 +85,40 @@ def has_console() -> bool:
         return False
 
 
+def open_shared_read(path: Path):
+    """Open a file for binary reading with FILE_SHARE_READ|WRITE|DELETE on Windows."""
+    if os.name == "nt":
+        try:
+            import msvcrt
+            GENERIC_READ = 0x80000000
+            FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+            OPEN_EXISTING = 3
+            FILE_ATTRIBUTE_NORMAL = 0x00000080
+            INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+            kernel32 = ctypes.windll.kernel32
+            kernel32.CreateFileW.restype = ctypes.c_void_p
+            handle = kernel32.CreateFileW(
+                str(path),
+                GENERIC_READ,
+                FILE_SHARE_ALL,
+                None,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            if handle is not None and handle != INVALID_HANDLE_VALUE:
+                fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+                return os.fdopen(fd, "rb")
+        except OSError:
+            pass
+    return path.open("rb")
+
+
+def shared_read_bytes(path: Path) -> bytes:
+    with open_shared_read(path) as fh:
+        return fh.read()
+
+
 def is_pid_alive(pid: int) -> bool:
     """Check whether a Windows process with the given PID is currently running."""
     if pid <= 0 or pid == os.getpid():
@@ -349,7 +383,7 @@ class CfmDataReader:
             return stats
 
         try:
-            data = wav_path.read_bytes()
+            data = shared_read_bytes(wav_path)
         except OSError:
             return stats
 
@@ -374,7 +408,7 @@ class CfmDataReader:
             return counts
 
         try:
-            data = wav_path.read_bytes()
+            data = shared_read_bytes(wav_path)
             file_dt = datetime.strptime(file_date_str, "%Y%m%d")
         except (OSError, ValueError):
             return counts
@@ -430,7 +464,7 @@ class CfmDataReader:
         if not wav_path.exists():
             return events
         try:
-            data = wav_path.read_bytes()
+            data = shared_read_bytes(wav_path)
             file_dt = datetime.strptime(file_date_str, "%Y%m%d")
         except (OSError, ValueError):
             return events
@@ -844,7 +878,7 @@ class LogStateTracker:
                     prev_off = 0
                 if size == prev_off:
                     continue
-                with t_path.open("rb") as fh:
+                with open_shared_read(t_path) as fh:
                     fh.seek(prev_off)
                     raw_chunk = fh.read()
                     last_nl = raw_chunk.rfind(b"\n")
@@ -900,7 +934,7 @@ class LogStateTracker:
                 if size == prev_offset:
                     continue
 
-                with path.open("rb") as fh:
+                with open_shared_read(path) as fh:
                     fh.seek(prev_offset)
                     raw_chunk = fh.read()
                     last_nl = raw_chunk.rfind(b"\n")
@@ -1125,7 +1159,7 @@ class ProMXTracker:
             try:
                 st = path.stat()
                 mtime_dt = datetime.fromtimestamp(st.st_mtime)
-                raw = path.read_bytes()
+                raw = shared_read_bytes(path)
                 last_nl = raw.rfind(b"\n")
                 if last_nl == -1:
                     continue
@@ -1200,7 +1234,7 @@ class ProMXTracker:
                     prev_off = 0
                 if size == prev_off:
                     continue
-                with t_path.open("rb") as fh:
+                with open_shared_read(t_path) as fh:
                     fh.seek(prev_off)
                     raw_chunk = fh.read()
                     last_nl = raw_chunk.rfind(b"\n")
@@ -1253,7 +1287,7 @@ class ProMXTracker:
                     prev_offset = 0
                 if size == prev_offset:
                     continue
-                with path.open("rb") as fh:
+                with open_shared_read(path) as fh:
                     fh.seek(prev_offset)
                     raw_chunk = fh.read()
                     last_nl = raw_chunk.rfind(b"\n")
