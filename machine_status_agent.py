@@ -793,8 +793,8 @@ class LogStateTracker:
 
         self._update_runtime(prev_status, self.log_status, ts_dt)
         if ts_dt is not None:
-            was_non_judge = (prev_code in (5, 7)) or (not prev_judge)
-            is_non_judge_now = (self.state_code in (5, 7)) or (not self.judge_enabled)
+            was_non_judge = (prev_code in (5, 6, 7)) or (not prev_judge)
+            is_non_judge_now = (self.state_code in (5, 6, 7)) or (not self.judge_enabled)
             if not was_non_judge and is_non_judge_now:
                 self._teach_started_at = ts_dt
             elif was_non_judge and not is_non_judge_now and self._teach_started_at is not None:
