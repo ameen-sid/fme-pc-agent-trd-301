@@ -696,6 +696,7 @@ class LogStateTracker:
 
         prev_status = self.log_status
         prev_code = self.state_code
+        prev_judge = self.judge_enabled
 
         if "rdoJudge.Tag=0" in body:
             self.judge_enabled = False
@@ -792,11 +793,11 @@ class LogStateTracker:
 
         self._update_runtime(prev_status, self.log_status, ts_dt)
         if ts_dt is not None:
-            was_teach = prev_code == 5
-            is_teach_now = self.state_code == 5
-            if not was_teach and is_teach_now:
+            was_non_judge = (prev_code in (5, 7)) or (not prev_judge)
+            is_non_judge_now = (self.state_code in (5, 7)) or (not self.judge_enabled)
+            if not was_non_judge and is_non_judge_now:
                 self._teach_started_at = ts_dt
-            elif was_teach and not is_teach_now and self._teach_started_at is not None:
+            elif was_non_judge and not is_non_judge_now and self._teach_started_at is not None:
                 if ts_dt >= self._teach_started_at:
                     self.teach_intervals.append((self._teach_started_at, ts_dt))
                 self._teach_started_at = None
@@ -810,6 +811,7 @@ class LogStateTracker:
         self.run_started_at = None
         self.teach_intervals.clear()
         self._teach_started_at = None
+        self.judge_enabled = True
         self._last_crimp_dt = None
         self._last_crimp_mono = None
         self._loading_history = True
