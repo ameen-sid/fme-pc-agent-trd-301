@@ -69,6 +69,7 @@ RE_TIMESTAMP = re.compile(r"^(\d{4}[-/]\d{2}[-/]\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d
 RE_STATE = re.compile(r"AuthorityOperationSet:.*\bstate=(\d+)")
 RE_WAVE_FILE = re.compile(r"Writing Wave File\s*:\s*(.+)", re.IGNORECASE)
 RE_TREND_FILE = re.compile(r"Writing Trend File\s*:\s*(.+)", re.IGNORECASE)
+RE_TREND_TIME = re.compile(r"^(\d{2}):(\d{2}):(\d{2})$")
 RE_CHANNEL_ENABLE = re.compile(r"F(\d)\s+R(\d)\s*$")
 ACTIVE_CRIMP_GAP_MAX_SEC = 15.0
 
@@ -572,6 +573,8 @@ class LogStateTracker:
         self._last_crimp_dt: datetime | None = None
         self._last_crimp_mono: float | None = None
         self._loading_history: bool = False
+        self._saw_trend_in_log: bool = False
+        self._trend_file_offsets: dict[Path, int] = {}
         self.detected_data_dir: Path | None = None
         self.crimp_times: deque[datetime] = deque()
 
@@ -717,6 +720,7 @@ class LogStateTracker:
                     self._last_crimp_mono = time.monotonic()
             self.cfm_connected = True
         elif "Writing Trend File" in body:
+            self._saw_trend_in_log = True
             m_trend = RE_TREND_FILE.search(body)
             if m_trend:
                 t_name = Path(m_trend.group(1).strip()).name.upper()
@@ -775,6 +779,8 @@ class LogStateTracker:
         self._last_crimp_dt = None
         self._last_crimp_mono = None
         self._loading_history = True
+        self._saw_trend_in_log = False
+        self._trend_file_offsets.clear()
         self.crimp_times.clear()
         self.file_offsets.clear()
         self.shift_totals = {
@@ -796,6 +802,9 @@ class LogStateTracker:
             except OSError:
                 continue
 
+        if not self._saw_trend_in_log:
+            self._poll_trend_fallback(log_dir, date_str, is_live=False)
+
         self._loading_history = False
         if self.state_code == 4:
             if (
@@ -809,6 +818,67 @@ class LogStateTracker:
 
         if self.current_file is not None:
             self.last_event = f"Tracking {self.current_file.name}"
+
+    def _poll_trend_fallback(self, log_dir: Path, date_str: str, is_live: bool) -> bool:
+        """Fallback for older pc_TCM (e.g. C&C 05) that writes data01/FYYYYMMDD.txt without logging 'Writing Trend File'."""
+        data_dir = self.detected_data_dir or (log_dir.parent / "data01")
+        if not data_dir.exists():
+            return False
+
+        try:
+            base_dt = datetime.strptime(date_str, "%Y%m%d")
+        except ValueError:
+            return False
+        next_str = (base_dt + timedelta(days=1)).strftime("%Y%m%d")
+        side = "F" if self.enabled_f or not self.enabled_r else "R"
+
+        got_crimp = False
+        for cal_d in (date_str, next_str):
+            t_path = data_dir / f"{side}{cal_d}.txt"
+            if not t_path.exists():
+                continue
+            prev_off = self._trend_file_offsets.get(t_path, 0)
+            try:
+                size = t_path.stat().st_size
+                if size < prev_off:
+                    prev_off = 0
+                if size == prev_off:
+                    continue
+                with t_path.open("rb") as fh:
+                    fh.seek(prev_off)
+                    raw_chunk = fh.read()
+                    last_nl = raw_chunk.rfind(b"\n")
+                    if last_nl == -1:
+                        continue
+                    text = raw_chunk[: last_nl + 1].decode("utf-8", errors="replace")
+                    self._trend_file_offsets[t_path] = prev_off + last_nl + 1
+                cal_base = datetime.strptime(cal_d, "%Y%m%d")
+                for line in text.splitlines():
+                    mt = RE_TREND_TIME.match(line.strip())
+                    if not mt:
+                        continue
+                    hh, mm, ss = map(int, mt.groups())
+                    ev_dt = cal_base.replace(hour=hh, minute=mm, second=ss)
+                    ev_prod_date, ev_shift = get_prod_date_and_shift(ev_dt)
+                    if ev_prod_date != date_str or self.is_in_teach_window(ev_dt):
+                        continue
+                    self._last_crimp_dt = ev_dt
+                    self.production_count_today += 1
+                    self.shift_totals[ev_shift]["production_count"] += 1
+                    self._add_crimp_runtime(ev_dt)
+                    self.crimp_times.append(ev_dt)
+                    self._prune_crimps(ev_dt if not is_live else None)
+                    self.last_crimp_at = ev_dt.isoformat(timespec="seconds")
+                    got_crimp = True
+            except OSError:
+                continue
+
+        if got_crimp and is_live and self.state_code == 4:
+            prev_st = self.log_status
+            self.log_status = "RUNNING"
+            self._last_crimp_mono = time.monotonic()
+            return prev_st != self.log_status
+        return False
 
     def poll_log(self, log_dir: Path, date_str: str) -> bool:
         """Load today's logs on startup/rollover, then tail all active files."""
@@ -847,6 +917,10 @@ class LogStateTracker:
                         changed = True
             except OSError as exc:
                 self.last_event = f"Log read error: {exc}"
+
+        if not self._saw_trend_in_log:
+            if self._poll_trend_fallback(log_dir, date_str, is_live=True):
+                changed = True
 
         if (
             self.state_code == 4
@@ -892,6 +966,8 @@ class ProMXTracker:
         self.shift_errors_f: dict[str, int] = {"A": 0, "B": 0, "C": 0}
         self.shift_errors_r: dict[str, int] = {"A": 0, "B": 0, "C": 0}
         self._pending_ch: str | None = None
+        self._pending_bad_ch: str | None = None
+        self._pending_bad_shift: str | None = None
         self._active_mins: dict[str, set[str]] = {"A": set(), "B": set(), "C": set()}
         self._last_activity_mono: float | None = None
         self._last_runtime_mono: float | None = None
@@ -970,7 +1046,28 @@ class ProMXTracker:
                 self.shift_errors_f[ev_shift] += 1
             else:
                 self.shift_errors_r[ev_shift] += 1
+            if self._pending_ch is not None and self._pending_ch != ch:
+                # First end of this wire was tentatively counted; roll it back because second end failed CFM
+                if self.production_count_today > 0:
+                    self.production_count_today -= 1
+                if self.shift_totals[ev_shift]["production_count"] > 0:
+                    self.shift_totals[ev_shift]["production_count"] -= 1
+                if self.crimp_times:
+                    self.crimp_times.pop()
+                self._pending_ch = None
+            else:
+                self._pending_bad_ch = ch
+                self._pending_bad_shift = ev_shift
             return True
+
+        if self._pending_bad_ch is not None:
+            if self._pending_bad_ch != ch and self._pending_bad_shift == ev_shift:
+                # Second end of a wire whose first end failed CFM; do not count as good production
+                self._pending_bad_ch = None
+                self._pending_bad_shift = None
+                return True
+            self._pending_bad_ch = None
+            self._pending_bad_shift = None
 
         # Pair CH=1 and CH=2 on the same wire; single-ended repeats increment immediately
         if self._pending_ch is None:
@@ -1019,6 +1116,8 @@ class ProMXTracker:
         self.shift_errors_f = {"A": 0, "B": 0, "C": 0}
         self.shift_errors_r = {"A": 0, "B": 0, "C": 0}
         self._pending_ch = None
+        self._pending_bad_ch = None
+        self._pending_bad_shift = None
         self._active_mins = {"A": set(), "B": set(), "C": set()}
         self.crimp_times.clear()
 
@@ -1075,6 +1174,67 @@ class ProMXTracker:
                     self._last_runtime_mono = now_mono
             except OSError:
                 pass
+
+    def _poll_trend_fallback(self, log_dir: Path, date_str: str, is_live: bool) -> bool:
+        """Fallback for older pc_TCM (e.g. C&C 05) that writes data01/FYYYYMMDD.txt without logging 'Writing Trend File'."""
+        data_dir = self.detected_data_dir or (log_dir.parent / "data01")
+        if not data_dir.exists():
+            return False
+
+        try:
+            base_dt = datetime.strptime(date_str, "%Y%m%d")
+        except ValueError:
+            return False
+        next_str = (base_dt + timedelta(days=1)).strftime("%Y%m%d")
+        side = "F" if self.enabled_f or not self.enabled_r else "R"
+
+        got_crimp = False
+        for cal_d in (date_str, next_str):
+            t_path = data_dir / f"{side}{cal_d}.txt"
+            if not t_path.exists():
+                continue
+            prev_off = self._trend_file_offsets.get(t_path, 0)
+            try:
+                size = t_path.stat().st_size
+                if size < prev_off:
+                    prev_off = 0
+                if size == prev_off:
+                    continue
+                with t_path.open("rb") as fh:
+                    fh.seek(prev_off)
+                    raw_chunk = fh.read()
+                    last_nl = raw_chunk.rfind(b"\n")
+                    if last_nl == -1:
+                        continue
+                    text = raw_chunk[: last_nl + 1].decode("utf-8", errors="replace")
+                    self._trend_file_offsets[t_path] = prev_off + last_nl + 1
+                cal_base = datetime.strptime(cal_d, "%Y%m%d")
+                for line in text.splitlines():
+                    mt = RE_TREND_TIME.match(line.strip())
+                    if not mt:
+                        continue
+                    hh, mm, ss = map(int, mt.groups())
+                    ev_dt = cal_base.replace(hour=hh, minute=mm, second=ss)
+                    ev_prod_date, ev_shift = get_prod_date_and_shift(ev_dt)
+                    if ev_prod_date != date_str or self.is_in_teach_window(ev_dt):
+                        continue
+                    self._last_crimp_dt = ev_dt
+                    self.production_count_today += 1
+                    self.shift_totals[ev_shift]["production_count"] += 1
+                    self._add_crimp_runtime(ev_dt)
+                    self.crimp_times.append(ev_dt)
+                    self._prune_crimps(ev_dt if not is_live else None)
+                    self.last_crimp_at = ev_dt.isoformat(timespec="seconds")
+                    got_crimp = True
+            except OSError:
+                continue
+
+        if got_crimp and is_live and self.state_code == 4:
+            prev_st = self.log_status
+            self.log_status = "RUNNING"
+            self._last_crimp_mono = time.monotonic()
+            return prev_st != self.log_status
+        return False
 
     def poll_log(self, log_dir: Path, date_str: str) -> bool:
         if self.current_date != date_str:
